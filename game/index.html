@@ -1,0 +1,1366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Last Lighthouse Shift — an escape room</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#0a0e16; }
+  #game { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; cursor:pointer; }
+  #status { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="The Last Lighthouse Shift: a one-room escape game. Click glowing objects to inspect them, solve three locks, and open the chained steel door before dawn."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* ================================================================
+   THE LAST LIGHTHOUSE SHIFT — a one-room escape game.
+   You are the keeper. A storm has slammed the steel door and the
+   chain is on. Three locks stand between you and the dawn:
+     1. the desk drawer's 4-digit keypad (the clue hangs on the
+        wall in plain sight: a circled calendar date and a clock
+        that stopped),
+     2. the iron safe's rotary dial (its combination is broadcast
+        by a station you must tune on the old crank radio),
+     3. the chained door itself, whose key hides inside the spare
+        lantern — light it with the safe's battery, open its base
+        with the safe's wrench.
+   Vanilla canvas, no libraries, no network. All art and sound are
+   synthesised in code. ?shot=cover|safe|lantern|win stages the
+   screenshot moments; ?auto=1 plays the whole route hands-free.
+   ================================================================ */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const statusEl = document.getElementById('status');
+const W = 1280, H = 800;
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  cv.width = innerWidth; cv.height = innerHeight;
+  scale = Math.min(cv.width / W, cv.height / H);
+  offX = (cv.width - W * scale) / 2; offY = (cv.height - H * scale) / 2;
+}
+addEventListener('resize', resize); resize();
+
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot');
+const AUTO = params.get('auto') === '1';
+const SEED = parseInt(params.get('seed') || '7', 10);
+let rngState = SEED * 2654435761 >>> 0;
+function rnd() { rngState ^= rngState << 13; rngState ^= rngState >>> 17; rngState ^= rngState << 5; rngState >>>= 0; return rngState / 4294967296; }
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+/* ---------------- game state ---------------- */
+const CODE = '2347';            // circled date 23, then minute 47 the clock stopped
+const STATION = 97.3;           // MHz — the numbers station
+const COMBO = [24, 9, 31];      // left 24, right 9, left 31
+const S = {
+  mode: 'title',                // title | play | win
+  t: 0, startedAt: 0, elapsed: 0, frozen: false,
+  panel: null,                  // keypad|calendar|clock|radio|safe|lantern|door|map|note
+  inv: [],                      // crank, wrench, battery, key
+  drawerOpen: false, crankTaken: false,
+  radioCranked: false, freq: 91.1, stationFound: false,
+  safeOpen: false, safeTaken: false,
+  lanternLit: false, lanternOpen: false, keyTaken: false,
+  chainOff: false, doorOpen: false,
+  keypadEntry: '', keypadMsg: '',
+  dial: 0, comboStep: 0, comboMsg: '',
+  hintTier: 0, hintsUsed: 0, toast: '', toastT: 0,
+  hover: null, mouse: { x: -99, y: -99 }, paused: false, muted: false,
+  winTime: 0, shake: 0, flash: 0, autoDone: false,
+};
+const ITEMS = {
+  crank:   { name: 'Brass Crank', icon: 'crank' },
+  wrench:  { name: 'Wrench',      icon: 'wrench' },
+  battery: { name: 'Battery',     icon: 'battery' },
+  key:     { name: 'Door Key',    icon: 'key' },
+};
+function has(id) { return S.inv.includes(id); }
+function give(id) { if (!has(id)) S.inv.push(id); }
+function objective() {
+  if (S.mode === 'win') return 'You are out. The storm is done with you.';
+  if (!S.drawerOpen) return 'LOCK 1 of 3 — Open the desk drawer. The wall remembers the code.';
+  if (!S.crankTaken) return 'Take the brass crank from the drawer.';
+  if (!S.radioCranked) return 'LOCK 2 of 3 — The radio is dead. Wind it with the crank.';
+  if (!S.stationFound) return 'Tune the radio slowly. Somewhere in the static, numbers are spoken.';
+  if (!S.safeOpen) return 'Turn the safe dial: LEFT 24 · RIGHT 9 · LEFT 31.';
+  if (!S.safeTaken) return 'Take the wrench and battery from the safe.';
+  if (!S.lanternLit) return 'LOCK 3 of 3 — Battery into the spare lantern.';
+  if (!S.keyTaken) return 'A key glints in the lantern — wrench its base open.';
+  if (!S.chainOff) return 'Unlock the padlock on the chained steel door.';
+  return 'Push the door open. Dawn is waiting.';
+}
+const HINTS = [
+  'Look at the wall, not the drawer: a date is circled, and the clock stopped at a telling minute.',
+  'The keeper wrote it down: "the day, then the minute it stopped." December 23… 11:47…',
+  'Drawer code: 2 3 4 7. Then wind the radio and tune near 97.3 MHz for the safe combination.',
+  'Safe dial: LEFT to 24, RIGHT to 9, LEFT to 31 — press SET at each number.',
+  'Battery into the spare lantern, wrench on its base screws, and the door key is yours.',
+];
+function toast(msg) { S.toast = msg; S.toastT = 4.2; statusEl.textContent = msg; }
+
+/* ---------------- audio (all synthesised) ---------------- */
+let AC = null, master = null, rainGain = null, staticGain = null;
+function audioInit() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = S.muted ? 0 : 0.9; master.connect(AC.destination);
+    const noiseBuf = AC.createBuffer(1, AC.sampleRate * 2, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    const mkNoise = (type, freq, q) => {
+      const src = AC.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+      const f = AC.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q;
+      const g = AC.createGain(); g.gain.value = 0;
+      src.connect(f); f.connect(g); g.connect(master); src.start();
+      return g;
+    };
+    rainGain = mkNoise('lowpass', 1400, 0.4); rainGain.gain.value = 0.05;
+    const waveGain = mkNoise('lowpass', 420, 0.8);
+    const lfo = AC.createOscillator(); lfo.frequency.value = 0.09;
+    const lfoG = AC.createGain(); lfoG.gain.value = 0.035;
+    lfo.connect(lfoG); lfoG.connect(waveGain.gain); waveGain.gain.value = 0.045; lfo.start();
+    staticGain = mkNoise('bandpass', 2400, 0.6);
+  } catch (e) { AC = null; }
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (!AC) return;
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type || 'sine'; o.frequency.value = freq;
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, AC.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+  o.connect(g); g.connect(master); o.start(); o.stop(AC.currentTime + dur + 0.02);
+}
+function noiseHit(dur, freq, vol, type) {
+  if (!AC) return;
+  const len = Math.floor(AC.sampleRate * dur);
+  const buf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = AC.createBufferSource(); src.buffer = buf;
+  const f = AC.createBiquadFilter(); f.type = type || 'bandpass'; f.frequency.value = freq;
+  const g = AC.createGain(); g.gain.value = vol;
+  src.connect(f); f.connect(g); g.connect(master); src.start();
+}
+const sfx = {
+  click: () => tone(1400, 0.05, 'square', 0.05),
+  beep: (n) => tone(660 + n * 60, 0.09, 'sine', 0.10),
+  deny: () => { tone(180, 0.22, 'sawtooth', 0.10); tone(140, 0.3, 'sawtooth', 0.10); },
+  unlock: () => { noiseHit(0.08, 3000, 0.2, 'highpass'); tone(880, 0.16, 'sine', 0.1); setTimeout(() => tone(1320, 0.22, 'sine', 0.1), 90); },
+  clang: () => { tone(196, 0.7, 'triangle', 0.22); tone(523, 0.5, 'triangle', 0.12); noiseHit(0.25, 900, 0.18); },
+  rattle: () => { for (let i = 0; i < 6; i++) setTimeout(() => noiseHit(0.06, 3800, 0.14, 'highpass'), i * 70); },
+  crank: () => { for (let i = 0; i < 8; i++) setTimeout(() => noiseHit(0.05, 1200, 0.12), i * 110); },
+  dialTick: () => noiseHit(0.03, 2600, 0.07, 'highpass'),
+  thunder: () => { noiseHit(1.6, 110, 0.30, 'lowpass'); },
+  chime: () => { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.9, 'sine', 0.12), i * 180)); },
+  voice: (n) => { tone(220 + n * 14, 0.34, 'sawtooth', 0.045); },
+};
+
+/* ---------------- drawing helpers ---------------- */
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function fillRR(x, y, w, h, r, c) { rr(x, y, w, h, r); ctx.fillStyle = c; ctx.fill(); }
+function text(str, x, y, size, color, align, weight, font) {
+  ctx.fillStyle = color; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.font = (weight || '600') + ' ' + size + 'px ' + (font || '"Segoe UI", system-ui, sans-serif');
+  ctx.fillText(str, x, y);
+}
+function line(x1, y1, x2, y2, c, w) { ctx.strokeStyle = c; ctx.lineWidth = w || 2; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
+function circ(x, y, r, c) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fillStyle = c; ctx.fill(); }
+function glow(x, y, r, color, alpha) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color); g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+}
+
+/* Hotspots in room coordinates; rebuilt each frame into `hits`. */
+let hits = [];
+function hit(id, x, y, w, h, label) { hits.push({ id, x, y, w, h, label }); }
+const HOT = {
+  calendar: { x: 56, y: 96, w: 168, h: 216, label: 'Wall calendar — a date is circled' },
+  clock:    { x: 248, y: 104, w: 150, h: 150, label: 'Stopped clock — 11:47' },
+  keypad:   { x: 84, y: 512, w: 300, h: 150, label: 'Desk drawer — 4-digit keypad lock' },
+  radio:    { x: 764, y: 288, w: 236, h: 148, label: 'Old crank radio' },
+  safe:     { x: 788, y: 452, w: 196, h: 212, label: 'Iron safe — rotary dial lock' },
+  lantern:  { x: 1006, y: 448, w: 92, h: 150, label: 'Spare lantern' },
+  door:     { x: 1108, y: 128, w: 150, h: 536, label: 'Chained steel door — padlock' },
+  map:      { x: 588, y: 104, w: 196, h: 168, label: 'Chart of the strait' },
+};
+
+/* ---------------- the room (one frame) ---------------- */
+function drawRoom(t) {
+  // stone wall
+  const wall = ctx.createLinearGradient(0, 56, 0, 712);
+  wall.addColorStop(0, '#2b3448'); wall.addColorStop(0.7, '#232b3d'); wall.addColorStop(1, '#1a2130');
+  ctx.fillStyle = wall; ctx.fillRect(0, 56, W, 656);
+  ctx.strokeStyle = 'rgba(0,0,0,0.22)'; ctx.lineWidth = 2;
+  for (let row = 0; row < 9; row++) {
+    const y = 92 + row * 62; line(0, y, W, y, 'rgba(0,0,0,0.20)', 2);
+    for (let i = 0; i < 9; i++) line(((i * 173 + row * 86) % W), y, ((i * 173 + row * 86) % W), y + 62, 'rgba(0,0,0,0.16)', 2);
+  }
+  // ceiling beams
+  for (let i = 0; i < 5; i++) { ctx.fillStyle = '#17110c'; ctx.fillRect(i * 300 - 40, 56, 34, 40); }
+  ctx.fillStyle = '#241a10'; ctx.fillRect(0, 56, W, 16);
+  // floor planks with perspective
+  const fl = ctx.createLinearGradient(0, 640, 0, 712);
+  fl.addColorStop(0, '#3a2a1a'); fl.addColorStop(1, '#241809');
+  ctx.fillStyle = fl; ctx.fillRect(0, 640, W, 72);
+  for (let i = 0; i <= 12; i++) line(i * 118 - 60, 712, 640 + (i * 118 - 700) * 0.72, 640, 'rgba(0,0,0,0.35)', 2);
+  line(0, 640, W, 640, 'rgba(0,0,0,0.5)', 3);
+  // rug
+  ctx.fillStyle = '#5c2733'; ctx.beginPath();
+  ctx.moveTo(420, 712); ctx.lineTo(500, 652); ctx.lineTo(880, 652); ctx.lineTo(980, 712); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#c8a24a'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.strokeStyle = 'rgba(200,162,74,0.5)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(470, 712); ctx.lineTo(540, 664); ctx.lineTo(845, 664); ctx.lineTo(925, 712); ctx.closePath(); ctx.stroke();
+
+  drawWindow(t);
+  drawCalendar(); drawClock(); drawMap(t);
+  drawDesk(t); drawRadioShelf(t); drawSafe(); drawLanternStand(t); drawDoor(t);
+  drawProps(t);
+  // warm lamp light wash + vignette
+  glow(300, 470, 420, 'rgba(255,176,84,0.55)', 0.35);
+  if (S.lanternLit) glow(1052, 510, 300, 'rgba(255,210,110,0.6)', 0.4);
+  const vg = ctx.createRadialGradient(640, 400, 380, 640, 400, 860);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(2,4,10,0.55)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 56, W, 656);
+  if (S.flash > 0) { ctx.fillStyle = 'rgba(210,225,255,' + (S.flash * 0.35) + ')'; ctx.fillRect(0, 56, W, 656); }
+}
+
+function drawWindow(t) {
+  const cx = 448, cy = 316, r = 158;
+  // stone reveal + brass ring
+  circ(cx, cy, r + 26, '#141a28'); circ(cx, cy, r + 14, '#6e5a33'); circ(cx, cy, r + 6, '#8a713f');
+  ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.clip();
+  const sky = ctx.createLinearGradient(0, cy - r, 0, cy + r);
+  if (S.doorOpen) { sky.addColorStop(0, '#f7c873'); sky.addColorStop(0.6, '#e8906a'); sky.addColorStop(1, '#7a5a7a'); }
+  else { sky.addColorStop(0, '#0b1830'); sky.addColorStop(0.55, '#12294a'); sky.addColorStop(1, '#0d2c3f'); }
+  ctx.fillStyle = sky; ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+  if (!S.doorOpen) { // moon + stars
+    circ(cx + 82, cy - 88, 26, '#e8eef7'); circ(cx + 70, cy - 96, 22, '#10233f');
+    ctx.fillStyle = 'rgba(255,255,255,0.8)';
+    for (let i = 0; i < 40; i++) { const sx = cx - r + ((i * 97) % (r * 2)), sy = cy - r + ((i * 57) % 150); ctx.fillRect(sx, sy, 2, 2); }
+  }
+  // sea with whitecaps
+  ctx.fillStyle = S.doorOpen ? '#3f6a8a' : '#0e2f47';
+  ctx.beginPath(); ctx.moveTo(cx - r, cy + 62);
+  for (let x = -r; x <= r; x += 16) ctx.lineTo(cx + x, cy + 62 + Math.sin(x * 0.05 + t * 2.2) * 7);
+  ctx.lineTo(cx + r, cy + r); ctx.lineTo(cx - r, cy + r); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(220,240,255,0.55)'; ctx.lineWidth = 2;
+  for (let i = 0; i < 7; i++) {
+    const wy = cy + 78 + i * 13, off = Math.sin(t * 1.7 + i * 2.1) * 22;
+    ctx.beginPath(); ctx.moveTo(cx - 110 + off + i * 9, wy); ctx.lineTo(cx - 52 + off + i * 9, wy); ctx.stroke();
+  }
+  // distant rocks + a ship's light
+  ctx.fillStyle = '#0a1420';
+  ctx.beginPath(); ctx.moveTo(cx - r, cy + 66); ctx.lineTo(cx - 96, cy + 34); ctx.lineTo(cx - 52, cy + 66); ctx.closePath(); ctx.fill();
+  const blink = (Math.sin(t * 2.4) > 0.4) ? 1 : 0.15;
+  glow(cx + 96, cy + 52, 16, 'rgba(255,90,80,0.9)', blink * 0.8); circ(cx + 96, cy + 52, 3, '#ff7a6a');
+  // rotating lighthouse beam sweeping past the glass
+  const ang = S.frozen ? -0.62 : Math.sin(t * 0.55) * 0.95 - 0.15;
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(ang);
+  const beam = ctx.createLinearGradient(0, 0, r + 60, 0);
+  beam.addColorStop(0, 'rgba(255,236,170,0.85)'); beam.addColorStop(1, 'rgba(255,236,170,0)');
+  ctx.fillStyle = beam;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(r + 70, -58); ctx.lineTo(r + 70, 58); ctx.closePath(); ctx.fill();
+  ctx.rotate(Math.PI);
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(r + 70, -44); ctx.lineTo(r + 70, 44); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // rain streaks on the glass
+  ctx.strokeStyle = 'rgba(190,220,255,0.5)'; ctx.lineWidth = 2;
+  for (let i = 0; i < 46; i++) {
+    const rx = cx - r + ((i * 67 + (S.frozen ? 0 : t * 260)) % (r * 2));
+    const ry = cy - r + ((i * 113 + (S.frozen ? 0 : t * 520)) % (r * 2));
+    line(rx, ry, rx - 5, ry + 17, 'rgba(190,220,255,0.45)', 2);
+  }
+  ctx.restore();
+  // cross bars + rivets
+  line(cx - r, cy, cx + r, cy, '#4a3d24', 9); line(cx, cy - r, cx, cy + r, '#4a3d24', 9);
+  circ(cx, cy, 15, '#6e5a33');
+  for (let i = 0; i < 12; i++) { const a = i / 12 * Math.PI * 2; circ(cx + Math.cos(a) * (r + 10), cy + Math.sin(a) * (r + 10), 4, '#3d3220'); }
+}
+
+function drawCalendar() {
+  const x = 62, y = 102, w = 156, h = 204;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(x + 6, y + 8, w, h);
+  fillRR(x, y, w, h, 4, '#e8e0c8');
+  fillRR(x, y, w, 40, 4, '#8c2f39');
+  text('DECEMBER', x + w / 2, y + 21, 21, '#f5eedd', 'center', '800');
+  const days = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+  days.forEach((d, i) => text(d, x + 16 + i * 21, y + 56, 12, '#7a6a4a', 'center', '700'));
+  let day = 1;
+  for (let row = 0; row < 5 && day <= 31; row++) {
+    for (let col = 0; col < 7 && day <= 31; col++) {
+      if (row === 0 && col < 2) continue;
+      const dx = x + 16 + col * 21, dy = y + 80 + row * 25;
+      const circled = day === 23;
+      text(String(day), dx, dy, circled ? 19 : 14, circled ? '#8c2f39' : '#4a4232', 'center', circled ? '900' : '600');
+      if (circled) {
+        ctx.strokeStyle = '#c0392b'; ctx.lineWidth = 3.5;
+        ctx.beginPath(); ctx.ellipse(dx, dy, 15, 13, -0.18, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.ellipse(dx, dy, 17, 15, -0.1, 0.4, Math.PI * 1.7); ctx.stroke();
+      }
+      if (day < 23) line(dx - 7, dy + 5, dx + 7, dy - 5, 'rgba(90,80,60,0.55)', 2);
+      day++;
+    }
+  }
+  text('relief boat due!', x + w / 2, y + h - 14, 13, '#8c2f39', 'center', '700', '"Comic Sans MS", cursive');
+  circ(x + w / 2, y - 2, 5, '#c8a24a');
+}
+
+function drawClock() {
+  const cx = 322, cy = 178, r = 66;
+  circ(cx + 4, cy + 6, r + 4, 'rgba(0,0,0,0.35)');
+  circ(cx, cy, r + 4, '#4a3520'); circ(cx, cy, r, '#e8e0c8');
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * Math.PI * 2, big = i % 3 === 0;
+    line(cx + Math.sin(a) * (r - (big ? 16 : 10)), cy - Math.cos(a) * (r - (big ? 16 : 10)),
+         cx + Math.sin(a) * (r - 4), cy - Math.cos(a) * (r - 4), '#4a4232', big ? 4 : 2);
+    if (big) text(String(i === 0 ? 12 : i), cx + Math.sin(a) * (r - 30), cy - Math.cos(a) * (r - 30), 19, '#33291a', 'center', '800');
+  }
+  // stopped at 11:47 — hour hand near 12, minute hand on 47
+  const ma = 47 / 60 * Math.PI * 2, ha = (11 + 47 / 60) / 12 * Math.PI * 2;
+  line(cx, cy, cx + Math.sin(ha) * 34, cy - Math.cos(ha) * 34, '#221a10', 7);
+  line(cx, cy, cx + Math.sin(ma) * 50, cy - Math.cos(ma) * 50, '#221a10', 5);
+  circ(cx, cy, 6, '#8c2f39');
+  fillRR(cx - 30, cy + 38, 60, 22, 6, '#8c2f39');
+  text('11:47', cx, cy + 50, 15, '#f5eedd', 'center', '800');
+  // pendulum still
+  line(cx, cy + r + 2, cx + 8, cy + r + 34, '#6e5a33', 3); circ(cx + 9, cy + r + 40, 10, '#c8a24a');
+}
+
+function drawMap(t) {
+  const x = 596, y = 110, w = 180, h = 156;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(x + 6, y + 8, w, h);
+  fillRR(x, y, w, h, 3, '#d9c9a3');
+  ctx.strokeStyle = '#8a713f'; ctx.lineWidth = 2; rr(x + 6, y + 6, w - 12, h - 12, 3); ctx.stroke();
+  // coastline
+  ctx.fillStyle = '#b8a678'; ctx.beginPath();
+  ctx.moveTo(x, y + h); ctx.lineTo(x, y + 60); ctx.quadraticCurveTo(x + 60, y + 30, x + 96, y + 74);
+  ctx.quadraticCurveTo(x + 130, y + 112, x + w, y + 96); ctx.lineTo(x + w, y + h); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#5a7a8a'; ctx.lineWidth = 2;
+  for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.moveTo(x + 14, y + 34 + i * 16); ctx.quadraticCurveTo(x + 70, y + 22 + i * 16, x + 150, y + 40 + i * 14); ctx.stroke(); }
+  // lighthouse mark + wrecks
+  const lx = x + 104, ly = y + 82;
+  ctx.fillStyle = '#8c2f39'; ctx.fillRect(lx - 5, ly - 22, 10, 22);
+  ctx.fillStyle = '#f5eedd'; ctx.fillRect(lx - 5, ly - 15, 10, 6);
+  glow(lx, ly - 26, 22, 'rgba(255,220,140,0.9)', 0.55 + Math.sin(t * 2) * 0.15); circ(lx, ly - 26, 4, '#ffe9a8');
+  [[x + 40, y + 44], [x + 148, y + 60]].forEach(p => {
+    line(p[0] - 6, p[1] - 6, p[0] + 6, p[1] + 6, '#8c2f39', 3);
+    line(p[0] + 6, p[1] - 6, p[0] - 6, p[1] + 6, '#8c2f39', 3);
+  });
+  text('SELAT BADAI', x + w / 2, y + h - 16, 14, '#5a4a2a', 'center', '800');
+  // compass rose
+  const px = x + 34, py = y + 118;
+  for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2; line(px, py, px + Math.sin(a) * 15, py - Math.cos(a) * 15, '#8a713f', 2); }
+  text('N', px, py - 24, 12, '#5a4a2a', 'center', '800');
+}
+
+function drawDesk(t) {
+  // desk body
+  ctx.fillStyle = '#4a3220'; ctx.fillRect(64, 512, 330, 150);
+  ctx.fillStyle = '#5d4028'; ctx.fillRect(52, 496, 354, 22);
+  ctx.fillStyle = 'rgba(255,210,150,0.14)'; ctx.fillRect(52, 496, 354, 5);
+  ctx.fillStyle = '#3a2716'; ctx.fillRect(64, 640, 330, 24);
+  // drawer front with keypad lock
+  const dx = 92, dy = 534, dw = 274, dh = 96;
+  fillRR(dx, dy, dw, dh, 6, S.drawerOpen ? '#2a1c0e' : '#54391f');
+  ctx.strokeStyle = '#2a1c0e'; ctx.lineWidth = 3; rr(dx, dy, dw, dh, 6); ctx.stroke();
+  if (S.drawerOpen) {
+    ctx.fillStyle = '#17100a'; ctx.fillRect(dx + 8, dy + 8, dw - 16, dh - 16);
+    if (!S.crankTaken) drawItemIcon('crank', dx + dw / 2, dy + dh / 2, 30);
+    text(S.crankTaken ? 'drawer empty — code 2347' : 'the brass crank!', dx + dw / 2, dy + dh - 16, 14, '#e8c88a', 'center', '700');
+  } else {
+    // keypad plate
+    fillRR(dx + dw / 2 - 52, dy + 12, 104, 72, 8, '#1c2129');
+    ctx.strokeStyle = '#c8a24a'; ctx.lineWidth = 2; rr(dx + dw / 2 - 52, dy + 12, 104, 72, 8); ctx.stroke();
+    fillRR(dx + dw / 2 - 40, dy + 18, 80, 20, 3, '#0d2b1e');
+    text(S.keypadEntry.padEnd(4, '·').split('').join(' '), dx + dw / 2, dy + 29, 16, '#5affa8', 'center', '800', 'monospace');
+    for (let r2 = 0; r2 < 3; r2++) for (let c2 = 0; c2 < 3; c2++)
+      circ(dx + dw / 2 - 26 + c2 * 26, dy + 50 + r2 * 13, 4.5, '#39424f');
+    circ(dx + dw / 2 + 40, dy + 29, 4, '#ff5a4a');
+    text('KEYPAD LOCK', dx + 52, dy + dh / 2, 13, '#c8a24a', 'center', '800');
+    text('4 DIGITS', dx + dw - 52, dy + dh / 2, 13, '#c8a24a', 'center', '800');
+  }
+  // oil lamp on desk
+  const lx = 118, ly = 496;
+  glow(lx, ly - 44, 92, 'rgba(255,180,90,0.85)', 0.5 + Math.sin(t * 9) * 0.05);
+  ctx.fillStyle = '#6e5a33'; ctx.beginPath(); ctx.moveTo(lx - 20, ly); ctx.lineTo(lx + 20, ly); ctx.lineTo(lx + 12, ly - 18); ctx.lineTo(lx - 12, ly - 18); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(255,220,160,0.35)';
+  ctx.beginPath(); ctx.moveTo(lx - 13, ly - 18); ctx.quadraticCurveTo(lx - 16, ly - 62, lx, ly - 74);
+  ctx.quadraticCurveTo(lx + 16, ly - 62, lx + 13, ly - 18); ctx.closePath(); ctx.fill();
+  const fl2 = Math.sin(t * 11) * 2;
+  ctx.fillStyle = '#ffb84a'; ctx.beginPath(); ctx.ellipse(lx + fl2 * 0.4, ly - 42, 7, 15 + fl2, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff0c0'; ctx.beginPath(); ctx.ellipse(lx, ly - 38, 3.5, 8, 0, 0, Math.PI * 2); ctx.fill();
+  // logbook, mug, papers, pencil
+  ctx.save(); ctx.translate(238, 488); ctx.rotate(-0.06);
+  fillRR(-56, -12, 112, 24, 3, '#e8e0c8'); line(0, -12, 0, 12, '#b8a678', 2);
+  ctx.strokeStyle = 'rgba(90,80,60,0.7)'; ctx.lineWidth = 1.5;
+  for (let i = 0; i < 3; i++) { line(-48, -6 + i * 7, -8, -6 + i * 7, 'rgba(90,80,60,0.7)', 1.5); line(8, -6 + i * 7, 44, -6 + i * 7, 'rgba(90,80,60,0.7)', 1.5); }
+  ctx.restore();
+  text('23 Dec — storm. Door chained', 238, 466, 13, '#d8cbb0', 'center', '600', '"Comic Sans MS", cursive');
+  text('from outside?? Radio dead.', 238, 482, 13, '#d8cbb0', 'center', '600', '"Comic Sans MS", cursive');
+  fillRR(330, 468, 30, 28, 4, '#8c2f39'); ctx.strokeStyle = '#8c2f39'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(364, 482, 9, -1.2, 1.2); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(340, 460); ctx.quadraticCurveTo(334, 446, 342, 436 + Math.sin(t * 3) * 3); ctx.stroke();
+  // chair + sleeping cat
+  ctx.fillStyle = '#3a2716'; ctx.fillRect(150, 560, 14, 104); ctx.fillRect(150, 560, 84, 14);
+  ctx.fillRect(150, 596, 84, 12);
+  const catY = 668;
+  ctx.fillStyle = '#c8763a'; ctx.beginPath(); ctx.ellipse(905, catY, 52, 24, 0, 0, Math.PI * 2); ctx.fill();
+  circ(857, catY - 8, 20, '#c8763a');
+  ctx.fillStyle = '#c8763a';
+  ctx.beginPath(); ctx.moveTo(843, catY - 22); ctx.lineTo(847, catY - 38); ctx.lineTo(857, catY - 24); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(861, catY - 26); ctx.lineTo(869, catY - 40); ctx.lineTo(873, catY - 22); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#a85a28'; ctx.lineWidth = 4;
+  for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(897 + i * 20, catY - 6, 14, Math.PI * 1.15, Math.PI * 1.75); ctx.stroke(); }
+  const tail = Math.sin(t * 1.6) * 8;
+  ctx.strokeStyle = '#c8763a'; ctx.lineWidth = 9; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(953, catY + 6); ctx.quadraticCurveTo(989, catY - 6, 985, catY - 30 + tail); ctx.stroke();
+  ctx.lineCap = 'butt';
+  text('z', 835, catY - 44 + Math.sin(t * 2) * 3, 16, 'rgba(200,220,255,0.8)', 'center', '700');
+  text('z', 823, catY - 62 + Math.sin(t * 2 + 1) * 3, 12, 'rgba(200,220,255,0.6)', 'center', '700');
+}
+
+function drawRadioShelf(t) {
+  // shelf
+  ctx.fillStyle = '#4a3220'; ctx.fillRect(752, 428, 262, 14);
+  ctx.fillStyle = '#3a2716'; ctx.fillRect(770, 442, 12, 26); ctx.fillRect(978, 442, 12, 26);
+  // books beside radio
+  const cols = ['#8c2f39', '#2e5a6e', '#c8a24a', '#4a6e3a'];
+  cols.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(758 + i * 17, 372 - (i % 2) * 8, 14, 56 + (i % 2) * 8); });
+  drawRadio(852, 300, 150, 128, t, false);
+}
+
+function drawRadio(x, y, w, h, t, big) {
+  fillRR(x, y, w, h, 10, '#5d4028');
+  ctx.strokeStyle = '#2a1c0e'; ctx.lineWidth = 3; rr(x, y, w, h, 10); ctx.stroke();
+  fillRR(x + 8, y + 8, w - 16, h - 16, 8, '#6e4c30');
+  // speaker grille
+  const gx = x + 16, gy = y + 18, gw = w * 0.42, gh = h - 36;
+  fillRR(gx, gy, gw, gh, 6, '#3a2716');
+  ctx.strokeStyle = 'rgba(200,162,74,0.65)'; ctx.lineWidth = 2;
+  for (let i = 0; i < 6; i++) line(gx + 6, gy + 10 + i * (gh - 18) / 5, gx + gw - 6, gy + 10 + i * (gh - 18) / 5, 'rgba(200,162,74,0.65)', 2);
+  // tuning window
+  const tx = x + w * 0.52, ty = y + 16, tw = w * 0.42, th = h * 0.34;
+  fillRR(tx, ty, tw, th, 5, S.radioCranked ? '#f2d492' : '#241a10');
+  if (S.radioCranked) glow(tx + tw / 2, ty + th / 2, tw * 0.8, 'rgba(255,210,130,0.8)', 0.35);
+  for (let f = 88; f <= 108; f += 2) {
+    const fx = tx + 6 + (f - 88) / 20 * (tw - 12);
+    line(fx, ty + th - 6, fx, ty + th - (f % 4 === 0 ? 16 : 11), S.radioCranked ? '#5a4020' : '#4a3a28', 2);
+    if (big ? f % 4 === 0 : (f === 88 || f === 98 || f === 108)) text(String(f), fx, ty + 11, big ? 13 : 10, S.radioCranked ? '#5a4020' : '#4a3a28', 'center', '700');
+  }
+  const nx = tx + 6 + (S.freq - 88) / 20 * (tw - 12);
+  line(nx, ty + 3, nx, ty + th - 3, '#c0392b', 3);
+  text(S.radioCranked ? S.freq.toFixed(1) + ' MHz' : 'NO POWER', tx + tw / 2, ty + th + (big ? 18 : 14), big ? 17 : 13, S.radioCranked ? '#ffd98a' : '#8a7a5a', 'center', '800', 'monospace');
+  // knobs + crank socket
+  const ky = y + h - (big ? 34 : 26);
+  circ(tx + tw * 0.28, ky, big ? 17 : 13, '#2a1c0e'); circ(tx + tw * 0.28, ky, big ? 12 : 9, '#c8a24a');
+  line(tx + tw * 0.28, ky, tx + tw * 0.28 + Math.cos(S.freq) * (big ? 11 : 8), ky + Math.sin(S.freq) * (big ? 11 : 8), '#2a1c0e', 3);
+  circ(tx + tw * 0.74, ky, big ? 17 : 13, '#2a1c0e'); circ(tx + tw * 0.74, ky, big ? 12 : 9, '#8a713f');
+  // antenna
+  line(x + w - 14, y + 6, x + w + 34, y - 74, '#9aa4b2', 3);
+  circ(x + w + 34, y - 74, 5, '#c8ccd4');
+  if (S.radioCranked && Math.abs(S.freq - STATION) < 0.35) {
+    ctx.strokeStyle = 'rgba(255,217,138,0.8)'; ctx.lineWidth = 2;
+    for (let i = 1; i <= 3; i++) { ctx.beginPath(); ctx.arc(x + w + 34, y - 74, i * 13 + Math.sin(t * 6) * 2, -0.6, 1.4); ctx.stroke(); }
+  }
+}
+
+function drawSafe() {
+  const x = 796, y = 452, w = 180, h = 212;
+  ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(x + 8, y + h - 6, w, 14);
+  const g = ctx.createLinearGradient(x, y, x + w, y);
+  g.addColorStop(0, '#39424f'); g.addColorStop(0.5, '#4c5866'); g.addColorStop(1, '#2c333e');
+  ctx.fillStyle = g; rr(x, y, w, h, 10); ctx.fill();
+  ctx.strokeStyle = '#14181f'; ctx.lineWidth = 3; rr(x, y, w, h, 10); ctx.stroke();
+  if (S.safeOpen) {
+    fillRR(x + 14, y + 14, w - 28, h - 28, 8, '#10141a');
+    if (!S.safeTaken) {
+      drawItemIcon('wrench', x + 52, y + 92, 34);
+      drawItemIcon('battery', x + 126, y + 92, 34);
+      text('wrench + battery!', x + w / 2, y + 160, 15, '#e8c88a', 'center', '700');
+    } else text('safe empty', x + w / 2, y + h / 2, 15, '#7a8694', 'center', '600');
+    // swung door edge
+    ctx.fillStyle = '#39424f'; ctx.fillRect(x + w - 16, y + 8, 26, h - 16);
+    ctx.strokeStyle = '#14181f'; ctx.strokeRect(x + w - 16, y + 8, 26, h - 16);
+  } else {
+    fillRR(x + 14, y + 14, w - 28, h - 28, 8, 'rgba(255,255,255,0.04)');
+    ctx.strokeStyle = 'rgba(0,0,0,0.4)'; ctx.lineWidth = 2; rr(x + 14, y + 14, w - 28, h - 28, 8); ctx.stroke();
+    text('HARBOUR IRON Co.', x + w / 2, y + 34, 13, '#c8ccd4', 'center', '800');
+    drawDial(x + w / 2, y + 108, 52, S.dial);
+    // handle spokes
+    circ(x + w / 2, y + 186, 10, '#c8a24a');
+    text('DIAL LOCK', x + w / 2, y + h - 14, 12, '#9aa4b2', 'center', '800');
+  }
+  // rivets + feet
+  [[x + 10, y + 10], [x + w - 10, y + 10], [x + 10, y + h - 10], [x + w - 10, y + h - 10]].forEach(p => circ(p[0], p[1], 4, '#14181f'));
+  ctx.fillStyle = '#1c2129'; ctx.fillRect(x + 14, y + h, 22, 10); ctx.fillRect(x + w - 36, y + h, 22, 10);
+}
+
+function drawDial(cx, cy, r, value) {
+  circ(cx, cy, r + 6, '#14181f'); circ(cx, cy, r, '#2c333e');
+  ctx.strokeStyle = '#c8a24a'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+  for (let n = 0; n < 40; n++) {
+    const a = n / 40 * Math.PI * 2, big = n % 5 === 0;
+    line(cx + Math.sin(a) * (r - (big ? 14 : 8)), cy - Math.cos(a) * (r - (big ? 14 : 8)),
+         cx + Math.sin(a) * (r - 3), cy - Math.cos(a) * (r - 3), big ? '#e8e0c8' : '#7a8694', big ? 3 : 2);
+    if (big) text(String(n), cx + Math.sin(a) * (r - 26), cy - Math.cos(a) * (r - 26), Math.max(11, r * 0.24), '#e8e0c8', 'center', '800');
+  }
+  // rotating knob with marker at current value
+  const a = value / 40 * Math.PI * 2;
+  circ(cx, cy, r * 0.42, '#4c5866');
+  ctx.strokeStyle = '#14181f'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, cy, r * 0.42, 0, Math.PI * 2); ctx.stroke();
+  line(cx, cy, cx + Math.sin(a) * r * 0.82, cy - Math.cos(a) * r * 0.82, '#ffb84a', 5);
+  circ(cx + Math.sin(a) * r * 0.82, cy - Math.cos(a) * r * 0.82, 6, '#ffb84a');
+  circ(cx, cy, r * 0.14, '#c8a24a');
+  // fixed pointer at top
+  ctx.fillStyle = '#ff5a4a';
+  ctx.beginPath(); ctx.moveTo(cx - 8, cy - r - 14); ctx.lineTo(cx + 8, cy - r - 14); ctx.lineTo(cx, cy - r - 2); ctx.closePath(); ctx.fill();
+}
+
+function drawLanternStand(t) {
+  // small stool + spare lantern
+  ctx.fillStyle = '#3a2716'; ctx.fillRect(1006, 600, 92, 12);
+  ctx.fillRect(1014, 612, 10, 52); ctx.fillRect(1080, 612, 10, 52);
+  drawLantern(1052, 512, 1, t);
+  text('SPARE', 1052, 626, 12, '#9aa4b2', 'center', '800');
+}
+
+function drawLantern(cx, cy, s, t) {
+  const w = 72 * s, h = 104 * s;
+  if (S.lanternLit) glow(cx, cy, 150 * s, 'rgba(255,214,120,0.9)', 0.55 + Math.sin(t * 7) * 0.05);
+  // handle
+  ctx.strokeStyle = '#39424f'; ctx.lineWidth = 5 * s;
+  ctx.beginPath(); ctx.arc(cx, cy - h / 2 + 6 * s, 24 * s, Math.PI, 0); ctx.stroke();
+  // cap + base
+  ctx.fillStyle = '#8c2f39';
+  ctx.beginPath(); ctx.moveTo(cx - w / 2, cy - h / 2 + 22 * s); ctx.lineTo(cx, cy - h / 2 - 6 * s); ctx.lineTo(cx + w / 2, cy - h / 2 + 22 * s); ctx.closePath(); ctx.fill();
+  fillRR(cx - w / 2 - 4 * s, cy + h / 2 - 20 * s, w + 8 * s, 20 * s, 5 * s, '#8c2f39');
+  ctx.strokeStyle = '#5c1d24'; ctx.lineWidth = 2; rr(cx - w / 2 - 4 * s, cy + h / 2 - 20 * s, w + 8 * s, 20 * s, 5 * s); ctx.stroke();
+  // glass
+  const gy = cy - h / 2 + 22 * s, gh = h - 42 * s;
+  const gg = ctx.createLinearGradient(0, gy, 0, gy + gh);
+  if (S.lanternLit) { gg.addColorStop(0, '#ffe9a8'); gg.addColorStop(1, '#ffb84a'); }
+  else { gg.addColorStop(0, 'rgba(160,190,220,0.20)'); gg.addColorStop(1, 'rgba(120,150,190,0.12)'); }
+  ctx.fillStyle = gg; ctx.fillRect(cx - w / 2 + 6 * s, gy, w - 12 * s, gh);
+  if (S.lanternLit) {
+    const fl = Math.sin(t * 10) * 2 * s;
+    ctx.fillStyle = '#fff6d8'; ctx.beginPath(); ctx.ellipse(cx + fl * 0.3, cy + 6 * s, 10 * s, 20 * s, 0, 0, Math.PI * 2); ctx.fill();
+    // THE KEY silhouette inside the glass
+    if (!S.keyTaken) drawItemIcon('key', cx + 16 * s, cy + 16 * s, 26 * s, '#3a2408');
+  } else {
+    ctx.strokeStyle = 'rgba(220,235,255,0.35)'; ctx.lineWidth = 3 * s;
+    line(cx - w / 4, gy + gh - 8 * s, cx + w / 6, gy + 10 * s, 'rgba(220,235,255,0.30)', 4 * s);
+  }
+  // cage bars
+  ctx.strokeStyle = '#2c333e'; ctx.lineWidth = 4 * s;
+  [-w / 2 + 4 * s, -w / 6, w / 6, w / 2 - 4 * s].forEach(off => line(cx + off, gy - 2 * s, cx + off, gy + gh + 2 * s, '#2c333e', 4 * s));
+  // base screws (wrench target)
+  circ(cx - w / 2 + 12 * s, cy + h / 2 - 10 * s, 4 * s, '#c8ccd4');
+  circ(cx + w / 2 - 12 * s, cy + h / 2 - 10 * s, 4 * s, '#c8ccd4');
+  if (S.lanternOpen) text('base open', cx, cy + h / 2 + 16 * s, 13 * s, '#e8c88a', 'center', '700');
+}
+
+function drawDoor(t) {
+  const x = 1116, y = 136, w = 134, h = 528;
+  // frame
+  ctx.fillStyle = '#141a28'; ctx.fillRect(x - 14, y - 14, w + 28, h + 14);
+  if (S.doorOpen) {
+    const dawn = ctx.createLinearGradient(0, y, 0, y + h);
+    dawn.addColorStop(0, '#ffe9a8'); dawn.addColorStop(0.45, '#ffb877'); dawn.addColorStop(0.75, '#e87a6a'); dawn.addColorStop(1, '#5a7a9a');
+    ctx.fillStyle = dawn; ctx.fillRect(x, y, w, h);
+    circ(x + w / 2, y + 232, 34, '#fff3c8');
+    glow(x + w / 2, y + 232, 170, 'rgba(255,220,150,0.95)', 0.85);
+    // sea + path silhouette
+    ctx.fillStyle = '#3f5a72'; ctx.fillRect(x, y + 344, w, 60);
+    ctx.fillStyle = '#2a2118';
+    ctx.beginPath(); ctx.moveTo(x, y + h); ctx.lineTo(x + 40, y + 404); ctx.lineTo(x + 96, y + 404); ctx.lineTo(x + w, y + h); ctx.closePath(); ctx.fill();
+    // gulls
+    ctx.strokeStyle = '#4a3a4a'; ctx.lineWidth = 2.5;
+    [[x + 34, y + 120], [x + 78, y + 88], [x + 102, y + 150]].forEach((p, i) => {
+      const f = Math.sin(t * 5 + i * 2) * 4;
+      ctx.beginPath(); ctx.moveTo(p[0] - 13, p[1] + f); ctx.quadraticCurveTo(p[0], p[1] - 7, p[0] + 13, p[1] + f); ctx.stroke();
+    });
+    // open door slab swung inward (left edge)
+    ctx.fillStyle = '#39424f';
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 52, y + 44); ctx.lineTo(x - 52, y + h - 30); ctx.lineTo(x, y + h); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#14181f'; ctx.lineWidth = 3; ctx.stroke();
+    // light spill on floor
+    ctx.fillStyle = 'rgba(255,205,130,0.30)';
+    ctx.beginPath(); ctx.moveTo(x, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w + 10, 712); ctx.lineTo(x - 190, 712); ctx.closePath(); ctx.fill();
+    return;
+  }
+  // steel slab
+  const g = ctx.createLinearGradient(x, y, x + w, y);
+  g.addColorStop(0, '#46525f'); g.addColorStop(0.5, '#576575'); g.addColorStop(1, '#39424f');
+  ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#1c2129'; ctx.lineWidth = 3; ctx.strokeRect(x + 10, y + 10, w - 20, h - 20);
+  ctx.strokeRect(x + 10, y + h / 2 - 60, w - 20, 120);
+  for (let i = 0; i < 8; i++) { circ(x + 16, y + 26 + i * 66, 4, '#1c2129'); circ(x + w - 16, y + 26 + i * 66, 4, '#1c2129'); }
+  // small barred window in door
+  fillRR(x + w / 2 - 30, y + 44, 60, 74, 6, '#0d1c30');
+  ctx.strokeStyle = '#1c2129'; ctx.lineWidth = 5;
+  [-18, 0, 18].forEach(off => line(x + w / 2 + off, y + 46, x + w / 2 + off, y + 116, '#1c2129', 5));
+  glow(x + w / 2, y + 80, 40, 'rgba(140,180,240,0.7)', 0.35);
+  text('KEEP OUT', x + w / 2, y + 148, 15, '#d8dee6', 'center', '900');
+  text('— STORM —', x + w / 2, y + 170, 12, '#9aa4b2', 'center', '700');
+  // wheel handle
+  const wx = x + w / 2, wy = y + 300;
+  ctx.strokeStyle = '#c8a24a'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.arc(wx, wy, 34, 0, Math.PI * 2); ctx.stroke();
+  for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2 + 0.4; line(wx, wy, wx + Math.cos(a) * 34, wy + Math.sin(a) * 34, '#c8a24a', 6); }
+  circ(wx, wy, 10, '#8a713f');
+  // chains (two diagonals) + padlock
+  drawChain(x - 6, y + 196, x + w + 6, y + 330, S.chainOff ? 0.55 : 0);
+  drawChain(x - 6, y + 330, x + w + 6, y + 196, S.chainOff ? 0.55 : 0);
+  if (!S.chainOff) drawPadlock(wx, wy + 78, 1);
+  else {
+    drawPadlock(wx + 26, wy + 150, 1, true);
+    text('chain off!', wx, wy + 128, 15, '#ffd98a', 'center', '800');
+  }
+  // hinges
+  ctx.fillStyle = '#1c2129'; ctx.fillRect(x - 8, y + 70, 16, 44); ctx.fillRect(x - 8, y + h - 120, 16, 44);
+}
+
+function drawChain(x1, y1, x2, y2, sag) {
+  const n = 16;
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    const px = lerp(x1, x2, t), py = lerp(y1, y2, t) + Math.sin(t * Math.PI) * (10 + sag * 90);
+    ctx.save(); ctx.translate(px, py); ctx.rotate(Math.atan2(y2 - y1, x2 - x1) + (i % 2 ? 0.5 : -0.5));
+    ctx.strokeStyle = i % 2 ? '#9aa4b2' : '#6e7a88'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.ellipse(0, 0, 9, 6, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawPadlock(cx, cy, s, open) {
+  ctx.strokeStyle = '#c8ccd4'; ctx.lineWidth = 8 * s;
+  ctx.beginPath();
+  if (open) ctx.arc(cx + 8 * s, cy - 26 * s, 20 * s, Math.PI * 0.95, Math.PI * 2.05);
+  else ctx.arc(cx, cy - 24 * s, 20 * s, Math.PI, 0);
+  ctx.stroke();
+  fillRR(cx - 30 * s, cy - 26 * s, 60 * s, 52 * s, 8 * s, '#c8a24a');
+  ctx.strokeStyle = '#8a6a24'; ctx.lineWidth = 3; rr(cx - 30 * s, cy - 26 * s, 60 * s, 52 * s, 8 * s); ctx.stroke();
+  circ(cx, cy - 4 * s, 8 * s, '#3a2a08');
+  ctx.fillStyle = '#3a2a08'; ctx.fillRect(cx - 3.5 * s, cy - 4 * s, 7 * s, 16 * s);
+  text(open ? 'OPEN' : 'LOCK 3', cx, cy + 40 * s, 12 * s, '#ffd98a', 'center', '900');
+}
+
+function drawProps(t) {
+  // hanging bulb swinging
+  const bx = 640 + Math.sin(t * 0.9) * 26, by = 150;
+  line(640, 72, bx, by, '#14100c', 3);
+  glow(bx, by + 14, 90, 'rgba(255,220,150,0.8)', 0.4);
+  circ(bx, by + 14, 13, '#ffe9a8'); circ(bx, by + 2, 6, '#39424f');
+  // raincoat + boots by the door
+  ctx.fillStyle = '#c8a24a';
+  ctx.beginPath(); // body
+  ctx.moveTo(1040, 168); ctx.lineTo(1076, 168); ctx.lineTo(1082, 332); ctx.lineTo(1034, 332); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); // sleeves
+  ctx.moveTo(1040, 176); ctx.lineTo(1022, 196); ctx.lineTo(1030, 286); ctx.lineTo(1044, 282); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(1076, 176); ctx.lineTo(1094, 196); ctx.lineTo(1086, 286); ctx.lineTo(1072, 282); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.arc(1058, 164, 17, Math.PI, 0); ctx.fill(); // hood
+  ctx.fillStyle = '#a8823a'; ctx.fillRect(1054, 168, 8, 164);
+  ctx.fillRect(1034, 252, 48, 10); // belt
+  circ(1058, 146, 6, '#6e5a33');
+  ctx.fillStyle = '#2c333e';
+  fillRR(1024, 632, 26, 34, 4, '#2c333e'); fillRR(1024, 656, 38, 12, 4, '#2c333e');
+  fillRR(1064, 632, 26, 34, 4, '#39424f'); fillRR(1064, 656, 38, 12, 4, '#39424f');
+  // bucket catching a drip
+  const drip = (t * 0.7) % 1;
+  ctx.fillStyle = '#576575';
+  ctx.beginPath(); ctx.moveTo(668, 656); ctx.lineTo(716, 656); ctx.lineTo(708, 700); ctx.lineTo(676, 700); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(160,200,240,0.8)'; ctx.fillRect(672, 660, 40, 5);
+  if (!S.frozen) circ(692, 300 + drip * 352, 3.5, 'rgba(170,210,250,0.9)');
+  line(692, 96, 692, 120, 'rgba(170,210,250,0.5)', 2);
+  // pipes along wall
+  ctx.strokeStyle = '#39424f'; ctx.lineWidth = 12;
+  ctx.beginPath(); ctx.moveTo(412, 600); ctx.lineTo(430, 600); ctx.stroke();
+  ctx.strokeStyle = '#576575'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(412, 596); ctx.lineTo(430, 596); ctx.stroke();
+  circ(430, 600, 14, '#8c2f39');
+  for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2; line(430, 600, 430 + Math.cos(a) * 14, 600 + Math.sin(a) * 14, '#5c1d24', 4); }
+}
+
+/* ---------------- item icons ---------------- */
+function drawItemIcon(id, cx, cy, s, tint) {
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(s / 30, s / 30);
+  ctx.lineCap = 'round';
+  if (id === 'crank') {
+    ctx.strokeStyle = tint || '#e0aa4a'; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(-22, 14); ctx.lineTo(2, 14); ctx.lineTo(2, -14); ctx.lineTo(22, -14); ctx.stroke();
+    circ(-22, 14, 8, tint || '#c8a24a'); circ(22, -14, 9, tint || '#8c5a2a');
+    circ(-22, 14, 3.5, '#3a2a08');
+  } else if (id === 'wrench') {
+    ctx.strokeStyle = tint || '#c8ccd4'; ctx.lineWidth = 10;
+    ctx.beginPath(); ctx.moveTo(-16, 20); ctx.lineTo(10, -8); ctx.stroke();
+    ctx.strokeStyle = tint || '#9aa4b2'; ctx.lineWidth = 9;
+    ctx.beginPath(); ctx.arc(16, -16, 13, -0.6, Math.PI * 1.35); ctx.stroke();
+    circ(-18, 22, 6, tint || '#7a8694');
+  } else if (id === 'battery') {
+    fillRR(-24, -13, 42, 26, 4, tint || '#2e7a4a');
+    ctx.fillStyle = tint || '#c8ccd4'; ctx.fillRect(18, -6, 7, 12);
+    ctx.fillStyle = tint || '#ffd94a';
+    ctx.beginPath(); ctx.moveTo(2, -10); ctx.lineTo(-8, 3); ctx.lineTo(-1, 3); ctx.lineTo(-5, 11); ctx.lineTo(7, -2); ctx.lineTo(0, -2); ctx.closePath(); ctx.fill();
+    text('+', -17, 0, 16, tint || '#e8f5e8', 'center', '900');
+  } else if (id === 'key') {
+    ctx.strokeStyle = tint || '#e8c25a'; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.arc(-16, 0, 12, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-5, 0); ctx.lineTo(26, 0); ctx.stroke();
+    ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(16, 0); ctx.lineTo(16, 12); ctx.moveTo(25, 0); ctx.lineTo(25, 15); ctx.stroke();
+  }
+  ctx.restore(); ctx.lineCap = 'butt';
+}
+
+/* ---------------- HUD + inventory ---------------- */
+function fmtTime(sec) {
+  const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
+  return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+function drawHUD() {
+  ctx.fillStyle = '#0d1220'; ctx.fillRect(0, 0, W, 56);
+  line(0, 56, W, 56, '#c8a24a', 2);
+  text('THE LAST LIGHTHOUSE SHIFT', 18, 28, 18, '#ffd98a', 'left', '900');
+  // lock pips
+  const locks = [S.drawerOpen, S.safeOpen, S.chainOff];
+  locks.forEach((open, i) => {
+    const x = 322 + i * 32;
+    circ(x, 28, 12, open ? '#2e7a4a' : '#5c2733');
+    text(open ? '✓' : String(i + 1), x, 29, 14, '#fff', 'center', '900');
+  });
+  // objective pill
+  const obj = S.objectiveOverride || objective();
+  ctx.font = '600 15px "Segoe UI", system-ui, sans-serif';
+  const ow = Math.min(560, ctx.measureText(obj).width + 34);
+  fillRR(700 - ow / 2, 10, ow, 36, 18, 'rgba(200,162,74,0.16)');
+  ctx.strokeStyle = 'rgba(200,162,74,0.7)'; ctx.lineWidth = 1.5; rr(700 - ow / 2, 10, ow, 36, 18); ctx.stroke();
+  text(obj, 700, 29, 15, '#f5eedd', 'center', '600');
+  // timer + buttons
+  text('⏱ ' + fmtTime(S.elapsed), 1024, 28, 18, '#c8d4e4', 'center', '800', 'monospace');
+  button('hint', 1082, 10, 76, 36, 'HINT (H)', '#2e3a4a');
+  button('mute', 1166, 10, 102, 36, S.muted ? 'SOUND OFF' : 'SOUND ON', '#2e3a4a');
+}
+function button(id, x, y, w, h, label, bg, fg) {
+  const hov = S.mouse.x >= x && S.mouse.x <= x + w && S.mouse.y >= y && S.mouse.y <= y + h;
+  fillRR(x, y, w, h, 9, hov ? '#c8a24a' : (bg || '#2e3a4a'));
+  ctx.strokeStyle = 'rgba(255,217,138,0.55)'; ctx.lineWidth = 1.5; rr(x, y, w, h, 9); ctx.stroke();
+  text(label, x + w / 2, y + h / 2 + 1, Math.min(17, w / (label.length * 0.62)), hov ? '#1a1408' : (fg || '#f5eedd'), 'center', '800');
+  hit(id, x, y, w, h, label);
+}
+function drawInventory() {
+  ctx.fillStyle = '#0d1220'; ctx.fillRect(0, 712, W, 88);
+  line(0, 712, W, 712, '#c8a24a', 2);
+  text('INVENTORY', 92, 740, 15, '#c8a24a', 'center', '900');
+  text('what you have found', 92, 764, 12, '#7a8694', 'center', '600');
+  const slots = ['crank', 'wrench', 'battery', 'key'];
+  slots.forEach((id, i) => {
+    const x = 190 + i * 196, y = 720, w = 180, h = 72;
+    const got = has(id);
+    fillRR(x, y, w, h, 10, got ? '#1d2a3a' : '#121926');
+    ctx.strokeStyle = got ? '#c8a24a' : '#2a3444'; ctx.lineWidth = got ? 2.5 : 1.5; rr(x, y, w, h, 10); ctx.stroke();
+    if (got) {
+      glow(x + 42, y + h / 2, 40, 'rgba(255,205,120,0.7)', 0.35);
+      drawItemIcon(id, x + 42, y + h / 2, 30);
+      text(ITEMS[id].name, x + 78, y + h / 2 - 9, 17, '#f5eedd', 'left', '800');
+      text(id === 'crank' ? (S.radioCranked ? 'radio wound ✓' : 'winds the radio')
+         : id === 'battery' ? (S.lanternLit ? 'in the lantern ✓' : 'for the lantern')
+         : id === 'wrench' ? (S.lanternOpen ? 'base opened ✓' : 'opens base screws')
+         : 'for the padlock', x + 78, y + h / 2 + 14, 12.5, '#9fb2c8', 'left', '600');
+    } else {
+      text('?', x + 42, y + h / 2, 26, '#33404f', 'center', '900');
+      text('not found yet', x + 78, y + h / 2, 14, '#4a5a6e', 'left', '600');
+    }
+  });
+  text('click glowing objects', 1118, 742, 13, '#7a8694', 'center', '600');
+  text('Esc closes · H hint · P pause', 1118, 764, 13, '#7a8694', 'center', '600');
+}
+
+/* ---------------- hover highlights ---------------- */
+function drawHotspots() {
+  if (S.mode !== 'play' || S.panel) return;
+  for (const id in HOT) {
+    const h = HOT[id];
+    hit('hot:' + id, h.x, h.y, h.w, h.h, h.label);
+    if (S.hover === 'hot:' + id) {
+      const pulse = 0.75 + Math.sin(S.t * 6) * 0.25;
+      ctx.strokeStyle = 'rgba(255,184,74,' + pulse + ')'; ctx.lineWidth = 3.5;
+      rr(h.x, h.y, h.w, h.h, 12); ctx.stroke();
+      glow(h.x + h.w / 2, h.y + h.h / 2, Math.max(h.w, h.h) * 0.62, 'rgba(255,184,74,0.5)', 0.30);
+      ctx.font = '700 15px "Segoe UI", system-ui, sans-serif';
+      const tw = ctx.measureText(h.label).width + 28;
+      const lx = clamp(h.x + h.w / 2 - tw / 2, 8, W - tw - 8);
+      const ly = h.y > 200 ? h.y - 40 : h.y + h.h + 8;
+      fillRR(lx, ly, tw, 32, 16, 'rgba(13,18,32,0.92)');
+      ctx.strokeStyle = '#ffb84a'; ctx.lineWidth = 1.5; rr(lx, ly, tw, 32, 16); ctx.stroke();
+      text(h.label, lx + tw / 2, ly + 17, 15, '#ffd98a', 'center', '700');
+    }
+  }
+}
+
+/* ---------------- inspect panels ---------------- */
+const PX = 462, PY = 92, PW = 392, PH = 566;
+function panelShell(title, sub) {
+  ctx.fillStyle = 'rgba(4,7,14,0.45)'; ctx.fillRect(0, 56, W, 656);
+  ctx.fillStyle = 'rgba(0,0,0,0.5)'; rr(PX + 8, PY + 10, PW, PH, 18); ctx.fill();
+  const g = ctx.createLinearGradient(0, PY, 0, PY + PH);
+  g.addColorStop(0, '#1d2738'); g.addColorStop(1, '#131b29');
+  ctx.fillStyle = g; rr(PX, PY, PW, PH, 18); ctx.fill();
+  ctx.strokeStyle = '#c8a24a'; ctx.lineWidth = 2.5; rr(PX, PY, PW, PH, 18); ctx.stroke();
+  text(title, PX + PW / 2, PY + 36, 25, '#ffd98a', 'center', '900');
+  if (sub) text(sub, PX + PW / 2, PY + 66, 15, '#9fb2c8', 'center', '600');
+  button('close', PX + PW - 52, PY + 14, 38, 38, '✕', '#5c2733');
+}
+function wrap(str, x, y, maxW, size, color, lh) {
+  ctx.font = '600 ' + size + 'px "Segoe UI", system-ui, sans-serif';
+  const words = str.split(' '); let lineStr = '', yy = y;
+  for (const w of words) {
+    if (ctx.measureText(lineStr + ' ' + w).width > maxW && lineStr) {
+      text(lineStr, x, yy, size, color, 'center', '600'); yy += lh || size * 1.45; lineStr = w;
+    } else lineStr = lineStr ? lineStr + ' ' + w : w;
+  }
+  if (lineStr) text(lineStr, x, yy, size, color, 'center', '600');
+  return yy;
+}
+
+function drawPanel(t) {
+  if (!S.panel) return;
+  const cx = PX + PW / 2;
+  if (S.panel === 'keypad') {
+    panelShell('🔢 DESK DRAWER', 'LOCK 1 of 3 — 4-digit keypad');
+    if (S.drawerOpen) {
+      fillRR(PX + 46, PY + 100, PW - 92, 190, 12, '#17100a');
+      ctx.strokeStyle = '#54391f'; ctx.lineWidth = 3; rr(PX + 46, PY + 100, PW - 92, 190, 12); ctx.stroke();
+      if (!S.crankTaken) {
+        glow(cx, PY + 185, 90, 'rgba(255,205,120,0.8)', 0.45);
+        drawItemIcon('crank', cx, PY + 180, 62);
+        text('A brass crank, oiled and ready.', cx, PY + 252, 17, '#f5eedd', 'center', '700');
+        button('takeCrank', cx - 110, PY + 320, 220, 54, 'TAKE BRASS CRANK', '#2e7a4a');
+      } else {
+        text('Drawer open. Code was 2 3 4 7 —', cx, PY + 170, 18, '#f5eedd', 'center', '700');
+        text('the circled 23rd, then minute 47.', cx, PY + 200, 18, '#f5eedd', 'center', '700');
+        button('close', cx - 90, PY + 320, 180, 54, 'BACK TO ROOM', '#2e3a4a');
+      }
+      return;
+    }
+    // display
+    fillRR(cx - 130, PY + 96, 260, 62, 10, '#0d2b1e');
+    ctx.strokeStyle = '#2e7a4a'; ctx.lineWidth = 2; rr(cx - 130, PY + 96, 260, 62, 10); ctx.stroke();
+    const shown = (S.keypadEntry + '····').slice(0, 4).split('').join('  ');
+    text(shown, cx, PY + 128, 38, '#5affa8', 'center', '800', 'monospace');
+    text(S.keypadMsg || 'the clue hangs on the wall, in plain sight', cx, PY + 182, 15,
+         S.keypadMsg ? '#ff9a8a' : '#9fb2c8', 'center', '700');
+    // keys 1-9, C 0 ⌫
+    const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', '⌫'];
+    keys.forEach((k, i) => {
+      const kx = cx - 138 + (i % 3) * 96, ky = PY + 206 + Math.floor(i / 3) * 76;
+      button('key:' + k, kx, ky, 84, 64, k, k === 'C' ? '#5c2733' : '#26344a');
+    });
+    text('type digits on your keyboard too', cx, PY + PH - 24, 13, '#7a8694', 'center', '600');
+  }
+  else if (S.panel === 'calendar') {
+    panelShell('📅 WALL CALENDAR', 'December — relief boat due');
+    ctx.save(); ctx.translate(cx - 110, PY + 110); ctx.scale(1.42, 1.42); ctx.translate(-62, -102);
+    drawCalendar(); ctx.restore();
+    wrap('Every day up to the 22nd is crossed out. The 23rd is circled twice, in red — today. Someone was counting on that boat.',
+         cx, PY + 448, PW - 70, 16, '#d8e2f0');
+    button('close', cx - 90, PY + PH - 74, 180, 50, 'BACK TO ROOM', '#2e3a4a');
+  }
+  else if (S.panel === 'clock') {
+    panelShell('🕰 STOPPED CLOCK', 'it has not ticked all night');
+    ctx.save(); ctx.translate(cx, PY + 250); ctx.scale(1.9, 1.9); ctx.translate(-322, -178);
+    drawClock(); ctx.restore();
+    wrap('The hands froze at 11:47, the minute the storm took the light. Under the clock, scratched in pencil: "the day, then the minute it stopped."',
+         cx, PY + 452, PW - 70, 16, '#d8e2f0');
+    button('close', cx - 90, PY + PH - 74, 180, 50, 'BACK TO ROOM', '#2e3a4a');
+  }
+  else if (S.panel === 'radio') {
+    panelShell('📻 OLD CRANK RADIO', 'LOCK 2 of 3 — first, power; then, the numbers');
+    drawRadio(PX + 56, PY + 104, PW - 112, 196, t, true);
+    if (!S.radioCranked) {
+      wrap(has('crank') ? 'The radio runs on a hand crank. You have the brass crank from the drawer.'
+                        : 'No batteries, no mains — this radio runs on a hand crank, and the crank is missing. Locked away, perhaps.',
+           cx, PY + 348, PW - 70, 16, '#d8e2f0');
+      if (has('crank')) button('windRadio', cx - 120, PY + 408, 240, 56, '🌀 WIND THE CRANK', '#2e7a4a');
+      else button('close', cx - 90, PY + 408, 180, 56, 'BACK TO ROOM', '#2e3a4a');
+    } else {
+      const near = Math.abs(S.freq - STATION);
+      // signal meter
+      fillRR(PX + 56, PY + 322, PW - 112, 22, 11, '#0d1220');
+      const sig = clamp(1 - near / 6, 0.04, 1);
+      fillRR(PX + 58, PY + 324, (PW - 116) * sig, 18, 9, near < 0.35 ? '#5affa8' : '#c8a24a');
+      text(near < 0.35 ? '📡 SIGNAL LOCKED — a calm voice reads numbers…' : 'static… a voice fades in and out…',
+           cx, PY + 366, 15, near < 0.35 ? '#5affa8' : '#9fb2c8', 'center', '700');
+      if (near < 0.35) {
+        fillRR(PX + 40, PY + 386, PW - 80, 58, 10, 'rgba(46,122,74,0.25)');
+        ctx.strokeStyle = '#2e7a4a'; ctx.lineWidth = 2; rr(PX + 40, PY + 386, PW - 80, 58, 10); ctx.stroke();
+        text('"…harbour safe… LEFT 24 · RIGHT 9 · LEFT 31…"', cx, PY + 416, 17, '#c8ffd8', 'center', '800');
+      }
+      button('tune:-', PX + 56, PY + 462, 128, 54, '◀ TUNE', '#26344a');
+      button('tune:+', PX + PW - 184, PY + 462, 128, 54, 'TUNE ▶', '#26344a');
+      text('← → arrow keys tune finely', cx, PY + PH - 24, 13, '#7a8694', 'center', '600');
+    }
+  }
+  else if (S.panel === 'safe') {
+    panelShell('🔐 IRON SAFE', 'LOCK 2 of 3 — rotary dial, 0–39');
+    // radio ticker strip: the clue stays visible while you dial
+    fillRR(PX + 30, PY + 88, PW - 60, 44, 10, S.stationFound ? 'rgba(46,122,74,0.28)' : 'rgba(92,39,51,0.35)');
+    ctx.strokeStyle = S.stationFound ? '#2e7a4a' : '#8c2f39'; ctx.lineWidth = 2; rr(PX + 30, PY + 88, PW - 60, 44, 10); ctx.stroke();
+    text(S.stationFound ? '📻 97.3 MHz: "LEFT 24 · RIGHT 9 · LEFT 31"'
+                        : '📻 the combination is broadcast somewhere on the radio…',
+         cx, PY + 111, 16, S.stationFound ? '#c8ffd8' : '#e8b8b0', 'center', '800');
+    if (S.safeOpen) {
+      fillRR(PX + 56, PY + 156, PW - 112, 200, 12, '#10141a');
+      ctx.strokeStyle = '#39424f'; ctx.lineWidth = 3; rr(PX + 56, PY + 156, PW - 112, 200, 12); ctx.stroke();
+      if (!S.safeTaken) {
+        glow(cx - 70, PY + 240, 70, 'rgba(255,205,120,0.7)', 0.4);
+        glow(cx + 70, PY + 240, 70, 'rgba(255,205,120,0.7)', 0.4);
+        drawItemIcon('wrench', cx - 70, PY + 238, 52);
+        drawItemIcon('battery', cx + 70, PY + 238, 52);
+        text('Wrench', cx - 70, PY + 292, 16, '#f5eedd', 'center', '800');
+        text('Battery', cx + 70, PY + 292, 16, '#f5eedd', 'center', '800');
+        text('CLANG. The safe swings open.', cx, PY + 182, 17, '#ffd98a', 'center', '800');
+        button('takeSafe', cx - 130, PY + 388, 260, 56, 'TAKE WRENCH + BATTERY', '#2e7a4a');
+      } else {
+        text('Safe open and empty.', cx, PY + 250, 18, '#f5eedd', 'center', '700');
+        button('close', cx - 90, PY + 388, 180, 56, 'BACK TO ROOM', '#2e3a4a');
+      }
+      return;
+    }
+    drawDial(cx, PY + 262, 104, S.dial);
+    text('dial reads  ' + S.dial, cx, PY + 402, 20, '#ffd98a', 'center', '900', 'monospace');
+    // combo progress
+    const dirs = ['LEFT', 'RIGHT', 'LEFT'];
+    dirs.forEach((d, i) => {
+      const x = cx - 132 + i * 92;
+      fillRR(x, PY + 424, 84, 40, 9, i < S.comboStep ? '#2e7a4a' : '#26344a');
+      text((i < S.comboStep ? '✓ ' : '') + d + ' ' + (S.stationFound ? COMBO[i] : '?'), x + 42, PY + 445, 15, '#f5eedd', 'center', '800');
+    });
+    text(S.comboMsg || 'turn to each number, press SET', cx, PY + 482, 14, S.comboMsg ? '#ff9a8a' : '#9fb2c8', 'center', '700');
+    button('dial:-', PX + 36, PY + PH - 76, 100, 56, '◀ LEFT', '#26344a');
+    button('dialSet', cx - 58, PY + PH - 76, 116, 56, 'SET ⏎', '#2e7a4a');
+    button('dial:+', PX + PW - 136, PY + PH - 76, 100, 56, 'RIGHT ▶', '#26344a');
+  }
+  else if (S.panel === 'lantern') {
+    panelShell('🏮 SPARE LANTERN', 'LOCK 3 of 3 — something is hidden in it');
+    ctx.save(); ctx.translate(cx, PY + 268); ctx.scale(1.85, 1.85); ctx.translate(-1052, -512);
+    drawLantern(1052, 512, 1, t); ctx.restore();
+    if (!S.lanternLit) {
+      wrap(has('battery') ? 'The lantern is dark, but its battery slot is empty. You are carrying a battery from the safe.'
+                          : 'The lantern is dark and its battery slot is empty. Inside the glass… is that a shape, or just shadow?',
+           cx, PY + 416, PW - 70, 16, '#d8e2f0');
+      if (has('battery')) button('lightLantern', cx - 130, PY + 472, 260, 56, '🔋 INSERT BATTERY', '#2e7a4a');
+      else button('close', cx - 90, PY + 472, 180, 56, 'BACK TO ROOM', '#2e3a4a');
+    } else if (!S.keyTaken) {
+      fillRR(PX + 36, PY + 392, PW - 72, 52, 10, 'rgba(200,162,74,0.22)');
+      ctx.strokeStyle = '#c8a24a'; ctx.lineWidth = 2; rr(PX + 36, PY + 392, PW - 72, 52, 10); ctx.stroke();
+      text('✨ A DOOR KEY glints inside the glass!', cx, PY + 419, 18, '#ffd98a', 'center', '900');
+      wrap('The base is screwed shut. ' + (has('wrench') ? 'Your wrench fits those screws.' : 'You need a wrench.'),
+           cx, PY + 466, PW - 70, 15, '#d8e2f0');
+      if (has('wrench')) button('openLantern', cx - 140, PY + 492, 280, 54, '🔧 UNSCREW BASE — TAKE KEY', '#2e7a4a');
+    } else {
+      wrap('Lantern lit, base open, key in your pocket. The chained door is next.', cx, PY + 430, PW - 70, 16, '#d8e2f0');
+      button('close', cx - 90, PY + 480, 180, 54, 'BACK TO ROOM', '#2e3a4a');
+    }
+  }
+  else if (S.panel === 'door') {
+    panelShell('⛓ CHAINED STEEL DOOR', 'LOCK 3 of 3 — padlock and chain');
+    // mini door
+    const dx = cx - 84, dy = PY + 104;
+    ctx.fillStyle = '#46525f'; ctx.fillRect(dx, dy, 168, 300);
+    ctx.strokeStyle = '#1c2129'; ctx.lineWidth = 3; ctx.strokeRect(dx + 8, dy + 8, 152, 284);
+    drawChain(dx - 8, dy + 70, dx + 176, dy + 190, S.chainOff ? 0.6 : 0);
+    drawChain(dx - 8, dy + 190, dx + 176, dy + 70, S.chainOff ? 0.6 : 0);
+    drawPadlock(cx, dy + 168, 1.25, S.chainOff);
+    if (S.chainOff) {
+      wrap('The chain hangs loose. Cold dawn air leaks around the frame.', cx, PY + 448, PW - 70, 16, '#d8e2f0');
+      button('openDoor', cx - 130, PY + 486, 260, 58, '🌅 PUSH THE DOOR OPEN', '#2e7a4a');
+    } else if (has('key')) {
+      wrap('The lantern key is heavy brass — exactly this padlock\'s size.', cx, PY + 448, PW - 70, 16, '#d8e2f0');
+      button('unlockDoor', cx - 130, PY + 486, 260, 58, '🗝 UNLOCK THE PADLOCK', '#2e7a4a');
+    } else {
+      wrap('Chained from your side, padlocked shut. The key is not on any hook in this room — it must be hidden somewhere clever.',
+           cx, PY + 448, PW - 70, 16, '#d8e2f0');
+      button('close', cx - 90, PY + 486, 180, 54, 'BACK TO ROOM', '#2e3a4a');
+    }
+  }
+  else if (S.panel === 'map') {
+    panelShell('🗺 CHART OF THE STRAIT', 'Selat Badai — the storm strait');
+    ctx.save(); ctx.translate(cx - 150, PY + 120); ctx.scale(1.68, 1.68); ctx.translate(-596, -110);
+    drawMap(t); ctx.restore();
+    wrap('Two red crosses: wrecks your light could not save. Tonight the light turns for no one — unless you get out and relight it.',
+         cx, PY + 448, PW - 70, 16, '#d8e2f0');
+    button('close', cx - 90, PY + PH - 74, 180, 50, 'BACK TO ROOM', '#2e3a4a');
+  }
+}
+
+/* ---------------- title / win / overlays ---------------- */
+function drawTitle(t) {
+  drawRoom(t);
+  ctx.fillStyle = 'rgba(5,8,16,0.62)'; ctx.fillRect(0, 56, W, 656);
+  glow(640, 300, 420, 'rgba(255,205,120,0.55)', 0.35);
+  text('⚓', 640, 168, 54, '#ffd98a', 'center', '400');
+  text('THE LAST', 640, 232, 58, '#f5eedd', 'center', '900');
+  text('LIGHTHOUSE SHIFT', 640, 296, 72, '#ffd98a', 'center', '900');
+  line(440, 336, 840, 336, '#c8a24a', 3);
+  wrap('23 December, 11:47 pm. The storm slammed the steel door and the chain is on. ' +
+       'One room. Three locks. A clue hiding in plain sight, a voice in the static, ' +
+       'and a key inside the lantern. Get out before dawn — the light must turn again.',
+       640, 378, 760, 19, '#d8e2f0', 28);
+  button('start', 490, 486, 300, 68, '▶  BEGIN THE SHIFT', '#8c2f39');
+  text('mouse: click glowing objects · keyboard: digits, ← →, Enter, Esc, H hint, P pause', 640, 592, 15, '#9fb2c8', 'center', '600');
+  text('🔢 keypad drawer   ·   📻 radio + dial safe   ·   ⛓ chained door', 640, 628, 16, '#ffd98a', 'center', '700');
+  drawInventory();
+}
+function grade(sec) {
+  if (sec <= 180) return ['S', 'Keeper of legend. The light never even blinked.'];
+  if (sec <= 360) return ['A', 'Swift and sure — the relief boat salutes you.'];
+  if (sec <= 600) return ['B', 'Out before dawn, with time to relight the lamp.'];
+  return ['C', 'Out at last. The gulls applaud, politely.'];
+}
+function drawWin(t) {
+  drawRoom(t);
+  const [g, lineStr] = grade(S.winTime);
+  ctx.fillStyle = 'rgba(20,14,24,0.45)'; ctx.fillRect(0, 56, W, 656);
+  const x = 340, y = 138, w = 600, h = 472;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; rr(x + 8, y + 10, w, h, 20); ctx.fill();
+  const gr = ctx.createLinearGradient(0, y, 0, y + h);
+  gr.addColorStop(0, '#2a2138'); gr.addColorStop(1, '#171226');
+  ctx.fillStyle = gr; rr(x, y, w, h, 20); ctx.fill();
+  ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 3; rr(x, y, w, h, 20); ctx.stroke();
+  text('🌅 YOU ESCAPED!', 640, y + 58, 46, '#ffd98a', 'center', '900');
+  text('The door swings wide. Dawn, gulls, and a calm sea.', 640, y + 104, 18, '#f5eedd', 'center', '600');
+  // three locks recap
+  const recap = [['🔢', 'Keypad drawer', '2347 — the 23rd, minute 47'],
+                 ['📻', 'Dial safe', '97.3 MHz → LEFT 24 · RIGHT 9 · LEFT 31'],
+                 ['⛓', 'Chained door', 'key hidden in the lit lantern']];
+  recap.forEach((r, i) => {
+    const ry = y + 150 + i * 52;
+    fillRR(x + 60, ry - 22, w - 120, 44, 10, 'rgba(255,217,138,0.10)');
+    text(r[0] + '  ' + r[1], x + 84, ry + 1, 17, '#ffd98a', 'left', '800');
+    text(r[2], x + w - 84, ry + 1, 15, '#d8e2f0', 'right', '600');
+  });
+  text('ESCAPE TIME', 500, y + 336, 15, '#9fb2c8', 'center', '800');
+  text(fmtTime(S.winTime), 500, y + 372, 44, '#f5eedd', 'center', '900', 'monospace');
+  text('GRADE', 780, y + 336, 15, '#9fb2c8', 'center', '800');
+  circ(780, y + 372, 34, '#c8a24a'); circ(780, y + 372, 29, '#8c2f39');
+  text(g, 780, y + 374, 38, '#ffd98a', 'center', '900');
+  text(lineStr + (S.hintsUsed ? '  (' + S.hintsUsed + ' hint' + (S.hintsUsed > 1 ? 's' : '') + ' used)' : '  (no hints!)'),
+       640, y + h - 34, 16, '#d8e2f0', 'center', '600');
+  button('restart', 500, y + h + 22, 280, 58, '↻  PLAY AGAIN', '#2e7a4a');
+}
+function drawOverlays() {
+  if (S.toastT > 0 && S.toast) {
+    ctx.font = '700 16px "Segoe UI", system-ui, sans-serif';
+    const tw = Math.min(980, ctx.measureText(S.toast).width + 44);
+    fillRR(640 - tw / 2, 660, tw, 40, 20, 'rgba(13,18,32,0.94)');
+    ctx.strokeStyle = '#ffb84a'; ctx.lineWidth = 1.5; rr(640 - tw / 2, 660, tw, 40, 20); ctx.stroke();
+    text(S.toast, 640, 681, 16, '#ffd98a', 'center', '700');
+  }
+  if (S.paused) {
+    ctx.fillStyle = 'rgba(5,8,16,0.66)'; ctx.fillRect(0, 56, W, 656);
+    text('⏸ PAUSED', 640, 360, 52, '#ffd98a', 'center', '900');
+    text('the storm waits for no one — press P to resume', 640, 412, 18, '#d8e2f0', 'center', '600');
+  }
+}
+
+/* ---------------- actions ---------------- */
+function startGame() {
+  S.mode = 'play'; S.startedAt = performance.now(); S.elapsed = 0;
+  toast('The chain rattles in the wind. Find a way out, keeper.');
+}
+function resetGame() {
+  const keepMuted = S.muted;
+  Object.assign(S, {
+    mode: 'title', panel: null, inv: [], drawerOpen: false, crankTaken: false,
+    radioCranked: false, freq: 91.1, stationFound: false, safeOpen: false, safeTaken: false,
+    lanternLit: false, lanternOpen: false, keyTaken: false, chainOff: false, doorOpen: false,
+    keypadEntry: '', keypadMsg: '', dial: 0, comboStep: 0, comboMsg: '',
+    hintTier: 0, hintsUsed: 0, elapsed: 0, winTime: 0, paused: false, autoDone: false,
+  });
+  S.muted = keepMuted;
+}
+function pressKey(k) {
+  if (k === 'C') { S.keypadEntry = ''; S.keypadMsg = ''; sfx.click(); return; }
+  if (k === '⌫') { S.keypadEntry = S.keypadEntry.slice(0, -1); sfx.click(); return; }
+  if (S.keypadEntry.length >= 4) return;
+  S.keypadEntry += k; sfx.beep(parseInt(k, 10));
+  if (S.keypadEntry.length === 4) {
+    if (S.keypadEntry === CODE) {
+      S.drawerOpen = true; S.keypadMsg = ''; sfx.unlock();
+      toast('CLICK. 2347 — the drawer springs open!');
+    } else {
+      S.keypadMsg = '✗ wrong code — the drawer stays shut';
+      sfx.deny(); S.shake = 0.35;
+      setTimeout(() => { S.keypadEntry = ''; }, 650);
+    }
+  }
+}
+function tune(d) {
+  S.freq = clamp(Math.round((S.freq + d) * 10) / 10, 88, 108);
+  sfx.dialTick();
+  if (Math.abs(S.freq - STATION) < 0.35 && !S.stationFound) {
+    S.stationFound = true; sfx.voice(3);
+    toast('📻 "…harbour safe… LEFT 24 · RIGHT 9 · LEFT 31…"');
+  }
+}
+function dialTurn(d) {
+  S.dial = (S.dial + d + 40) % 40; sfx.dialTick();
+}
+function dialSet() {
+  const want = COMBO[S.comboStep];
+  const dirs = ['LEFT', 'RIGHT', 'LEFT'];
+  if (S.dial === want) {
+    S.comboStep++; S.comboMsg = ''; sfx.unlock();
+    if (S.comboStep >= 3) {
+      S.safeOpen = true; sfx.clang(); S.shake = 0.4;
+      toast('CLANG! The safe swings open — wrench and battery inside.');
+    } else toast('Tumbler ' + S.comboStep + ' falls. Next: ' + dirs[S.comboStep] + ' to ' + COMBO[S.comboStep] + '.');
+  } else {
+    S.comboMsg = '✗ no tumbler falls at ' + S.dial + ' — combination reset';
+    S.comboStep = 0; sfx.deny(); S.shake = 0.3;
+  }
+}
+function act(id) {
+  audioInit();
+  if (id === 'start') { startGame(); sfx.unlock(); return; }
+  if (id === 'restart') { resetGame(); startGame(); return; }
+  if (id === 'mute') {
+    S.muted = !S.muted;
+    if (master) master.gain.value = S.muted ? 0 : 0.9;
+    return;
+  }
+  if (id === 'hint') {
+    const tier = Math.min(S.hintTier, HINTS.length - 1);
+    toast('💡 ' + HINTS[tier]);
+    if (S.hintTier < HINTS.length) { S.hintTier++; S.hintsUsed++; }
+    sfx.beep(5); return;
+  }
+  if (id === 'close') { S.panel = null; sfx.click(); return; }
+  if (id.startsWith('hot:')) {
+    const h = id.slice(4);
+    S.panel = h === 'keypad' ? 'keypad' : h;
+    sfx.click(); return;
+  }
+  if (id.startsWith('key:')) { pressKey(id.slice(4)); return; }
+  if (id === 'takeCrank') {
+    S.crankTaken = true; give('crank'); sfx.unlock();
+    toast('Got the Brass Crank. The dead radio needs exactly this.'); return;
+  }
+  if (id === 'windRadio') {
+    S.radioCranked = true; sfx.crank();
+    toast('The radio crackles to life. Tune slowly through the static…'); return;
+  }
+  if (id === 'tune:-') { tune(-0.2); return; }
+  if (id === 'tune:+') { tune(0.2); return; }
+  if (id === 'dial:-') { dialTurn(-1); return; }
+  if (id === 'dial:+') { dialTurn(1); return; }
+  if (id === 'dialSet') { dialSet(); return; }
+  if (id === 'takeSafe') {
+    S.safeTaken = true; give('wrench'); give('battery'); sfx.unlock();
+    toast('Got the Wrench and Battery. Now — the spare lantern.'); return;
+  }
+  if (id === 'lightLantern') {
+    S.lanternLit = true; sfx.unlock();
+    toast('The lantern flares — and a DOOR KEY glints inside the glass!'); return;
+  }
+  if (id === 'openLantern') {
+    S.lanternOpen = true; S.keyTaken = true; give('key'); sfx.rattle(); sfx.unlock();
+    toast('Base unscrewed. Got the Door Key!'); return;
+  }
+  if (id === 'unlockDoor') {
+    S.chainOff = true; sfx.rattle(); setTimeout(() => sfx.unlock(), 350);
+    toast('The padlock snaps open and the chain slithers down.'); return;
+  }
+  if (id === 'openDoor') {
+    S.doorOpen = true; S.panel = null; S.mode = 'win';
+    S.winTime = S.elapsed; sfx.chime();
+    statusEl.textContent = 'You escaped in ' + fmtTime(S.winTime);
+    return;
+  }
+}
+
+/* ---------------- input ---------------- */
+function toGame(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left - offX) / scale, y: (e.clientY - r.top - offY) / scale };
+}
+cv.addEventListener('pointermove', e => {
+  const p = toGame(e); S.mouse = p;
+  S.hover = null;
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const h = hits[i];
+    if (p.x >= h.x && p.x <= h.x + h.w && p.y >= h.y && p.y <= h.y + h.h) { S.hover = h.id; break; }
+  }
+});
+cv.addEventListener('pointerdown', e => {
+  const p = toGame(e); S.mouse = p;
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const h = hits[i];
+    if (p.x >= h.x && p.x <= h.x + h.w && p.y >= h.y && p.y <= h.y + h.h) { act(h.id); return; }
+  }
+  if (S.panel) { S.panel = null; }
+});
+addEventListener('keydown', e => {
+  const k = e.key;
+  if (k === 'Escape') { S.panel = null; return; }
+  if (k === 'p' || k === 'P') { if (S.mode === 'play') S.paused = !S.paused; return; }
+  if (k === 'm' || k === 'M') { act('mute'); return; }
+  if (k === 'h' || k === 'H') { if (S.mode === 'play') act('hint'); return; }
+  if (S.mode === 'title' && (k === 'Enter' || k === ' ')) { act('start'); return; }
+  if (S.mode === 'win' && k === 'Enter') { act('restart'); return; }
+  if (S.panel === 'keypad' && !S.drawerOpen) {
+    if (/^[0-9]$/.test(k)) pressKey(k);
+    else if (k === 'Backspace') pressKey('⌫');
+  }
+  if (S.panel === 'radio' && S.radioCranked) {
+    if (k === 'ArrowLeft') tune(-0.1);
+    if (k === 'ArrowRight') tune(0.1);
+  }
+  if (S.panel === 'safe' && !S.safeOpen) {
+    if (k === 'ArrowLeft') dialTurn(-1);
+    if (k === 'ArrowRight') dialTurn(1);
+    if (k === 'Enter') dialSet();
+  }
+});
+
+/* ---------------- deterministic screenshot staging ---------------- */
+function stageShot(name) {
+  S.frozen = true; S.t = 12.4; S.mode = 'play'; S.toastT = 0;
+  if (name === 'cover') {
+    // Most complete moment: whole room, beam cutting the window,
+    // keypad panel open mid-code, three items already found.
+    S.elapsed = 187;
+    S.inv = ['crank', 'wrench', 'battery'];
+    S.drawerOpen = false; S.keypadEntry = '23';
+    S.radioCranked = true; S.freq = 97.3; S.stationFound = true;
+    S.panel = 'keypad';
+    S.objectiveOverride = 'Three locks. One room. The wall remembers the code.';
+    S.toast = 'The clue was on the wall all along: circled 23rd + stopped at 11:47';
+    S.toastT = 99;
+  } else if (name === 'safe') {
+    S.elapsed = 264;
+    S.inv = ['crank'];
+    S.drawerOpen = true; S.crankTaken = true;
+    S.radioCranked = true; S.freq = 97.3; S.stationFound = true;
+    S.dial = 24; S.comboStep = 1;
+    S.panel = 'safe';
+  } else if (name === 'lantern') {
+    S.elapsed = 341;
+    S.inv = ['crank', 'wrench', 'battery'];
+    S.drawerOpen = true; S.crankTaken = true;
+    S.radioCranked = true; S.freq = 97.3; S.stationFound = true;
+    S.safeOpen = true; S.safeTaken = true;
+    S.lanternLit = true; S.chainOff = true;
+    S.panel = 'lantern';
+  } else if (name === 'win') {
+    S.elapsed = 372; S.winTime = 372;
+    S.inv = ['crank', 'wrench', 'battery', 'key'];
+    S.drawerOpen = true; S.crankTaken = true;
+    S.radioCranked = true; S.freq = 97.3; S.stationFound = true;
+    S.safeOpen = true; S.safeTaken = true;
+    S.lanternLit = true; S.lanternOpen = true; S.keyTaken = true;
+    S.chainOff = true; S.doorOpen = true; S.mode = 'win'; S.panel = null;
+  }
+  statusEl.textContent = 'shot:' + name;
+}
+if (SHOT) stageShot(SHOT);
+
+/* ---------------- autopilot: full route, hands-free ---------------- */
+if (AUTO) {
+  const steps = [
+    () => act('start'),
+    () => { S.panel = 'calendar'; },
+    () => { S.panel = 'clock'; },
+    () => { S.panel = 'keypad'; },
+    () => pressKey('2'), () => pressKey('3'), () => pressKey('4'), () => pressKey('7'),
+    () => act('takeCrank'),
+    () => { S.panel = 'radio'; },
+    () => act('windRadio'),
+    () => { while (Math.abs(S.freq - STATION) >= 0.35) tune(S.freq < STATION ? 0.2 : -0.2); },
+    () => { S.panel = 'safe'; },
+    () => { while (S.dial !== COMBO[0]) dialTurn(-1); dialSet(); },
+    () => { while (S.dial !== COMBO[1]) dialTurn(1); dialSet(); },
+    () => { while (S.dial !== COMBO[2]) dialTurn(-1); dialSet(); },
+    () => act('takeSafe'),
+    () => { S.panel = 'lantern'; },
+    () => act('lightLantern'),
+    () => act('openLantern'),
+    () => { S.panel = 'door'; },
+    () => act('unlockDoor'),
+    () => act('openDoor'),
+    () => {
+      S.autoDone = true;
+      window.__autoResult = {
+        mode: S.mode, doorOpen: S.doorOpen, inv: S.inv.slice(),
+        drawerOpen: S.drawerOpen, safeOpen: S.safeOpen, chainOff: S.chainOff,
+      };
+      document.title = 'AUTOPILOT WIN ' + fmtTime(S.winTime);
+      statusEl.textContent = 'AUTOPILOT WIN locks=3/3 items=' + S.inv.join(',');
+    },
+  ];
+  steps.forEach((fn, i) => setTimeout(fn, 350 + i * 420));
+}
+
+/* ---------------- main loop ---------------- */
+let lastTs = 0, thunderAt = 14;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
+  lastTs = ts;
+  if (!S.frozen && !S.paused) {
+    S.t += dt;
+    if (S.mode === 'play') S.elapsed += dt;
+    if (S.toastT > 0 && S.toastT < 90) S.toastT -= dt;
+    if (S.shake > 0) S.shake -= dt;
+    if (S.flash > 0) S.flash -= dt * 2.2;
+    if (S.t > thunderAt && S.mode !== 'win') {
+      S.flash = 1; sfx.thunder();
+      thunderAt = S.t + 11 + rnd() * 14;
+    }
+    // radio static level follows tuning distance
+    if (staticGain) {
+      const target = (S.panel === 'radio' && S.radioCranked)
+        ? clamp(Math.abs(S.freq - STATION) / 8, 0.004, 0.06) : 0;
+      staticGain.gain.value += (target - staticGain.gain.value) * 0.12;
+    }
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#0a0e16'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(scale, 0, 0, scale, offX, offY);
+  if (S.shake > 0) ctx.translate((rnd() - 0.5) * 9, (rnd() - 0.5) * 7);
+  hits = [];
+  if (S.mode === 'title') drawTitle(S.t);
+  else if (S.mode === 'win') { drawHUD(); drawWin(S.t); drawInventory(); }
+  else {
+    drawRoom(S.t);
+    drawHotspots();
+    drawPanel(S.t);
+    drawHUD();
+    drawInventory();
+  }
+  drawOverlays();
+  // HUD buttons must stay clickable above panels: re-register last
+  if (S.mode !== 'title') {
+    hit('hint', 1082, 10, 76, 36, 'HINT');
+    hit('mute', 1166, 10, 102, 36, 'SOUND');
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
